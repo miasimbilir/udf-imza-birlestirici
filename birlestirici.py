@@ -65,6 +65,14 @@ def _imza_bilgi_notlari(bi, cert):
     return notlar
 
 
+def _imza_sertifikasi_notu(bi, cert_ham, cert):
+    """(duzey, not): imzali signingCertificate(V2) niteligi, imzanin dogrulandigi
+    sertifikayi mi gosteriyor? duzey None ise eslesiyor (not bos); "uyari" ise
+    uyusmuyor; "bilgi" ise nitelik yok. Hicbiri islemi durdurmaz (karar 28.11.2026)."""
+    duzey, aciklama = dog.imza_sertifikasi_denetle(bi, cert_ham)
+    return duzey, (f"{cert['ad']} imzasında {aciklama}" if duzey else "")
+
+
 def _imza_anindaki_gecerlilik(bi, cert):
     """(z, gecerli_mi): z imza zamani; gecerli_mi None ise denetlenemedi."""
     z = zaman_coz(bi.get("zaman"))
@@ -104,18 +112,23 @@ def _imza_coz(u):
 def incele_tek(yol):
     """Tek bir UDF'yi inceler: kimler imzalamış, imzalar geçerli mi.
 
-    Birleştirme yapmaz. Döner: {ad, imzacilar, ozet, gecerli, sebep}
+    Birleştirme yapmaz. Döner: {ad, imzacilar, ozet, gecerli, sebep, notlar,
+    sertifika_uyarilari, bilgiler}
     """
     u = udf_oku(yol)
     sd = _imza_coz(u)
     dizin = _sertifika_dizini(sd)
     imzacilar, gecerli, sebep, notlar = [], True, "", []
+    sertifika_uyarilari, bilgiler = [], []
     for si in sd["imzalar"]:
         bi = cms.imza_bilgi(si)
         cert_ham, cert = dizin.get((bi.get("issuer_der"), bi.get("seri")), (None, None))
         ok, disi, s = dog.imza_dogrula(bi, cert_ham, u["content"])
-        zamaninda = None
+        zamaninda, sert_duzey = None, None
         if ok:
+            sert_duzey, sert_notu = _imza_sertifikasi_notu(bi, cert_ham, cert)
+            if sert_duzey:
+                (sertifika_uyarilari if sert_duzey == "uyari" else bilgiler).append(sert_notu)
             z, zamaninda = _imza_anindaki_gecerlilik(bi, cert)
             if zamaninda is None:
                 notlar.append(_denetlenemedi_notu(cert["ad"], bi))
@@ -130,9 +143,12 @@ def incele_tek(yol):
             "zaman": zaman_yaz(zaman_coz(bi.get("zaman"))),
             "capa": False, "disi": disi, "gecerli": ok,
             "sure_denetlenemedi": ok and zamaninda is None,
+            "sertifika_uyarisi": sert_duzey == "uyari",
         })
     return {"ad": os.path.basename(yol), "imzacilar": imzacilar, "gecerli": gecerli,
             "sebep": sebep, "detached": sd["detached"], "notlar": notlar,
+            "sertifika_uyarilari": list(dict.fromkeys(sertifika_uyarilari)),
+            "bilgiler": list(dict.fromkeys(bilgiler)),
             "ozet": hashlib.sha256(u["content"]).hexdigest()}
 
 
@@ -142,8 +158,10 @@ def denetle(yollar, capa_tckn="", bildir=None):
     bildir(adim, durum, detay) ile ilerleme bildirilir; durum:
     "calisiyor" | "tamam" | "hata".
 
-    Döner: {baytlar, ad, imzacilar, uyarilar, ozet, nushalar, adimlar}
-    — adimlar, denetim raporunu yazmak için (başlık, sonuç) çiftleri.
+    Döner: {baytlar, ad, imzacilar, uyarilar, sertifika_uyarilari, ozet, nushalar,
+    adimlar} — adimlar, denetim raporunu yazmak için (başlık, sonuç) çiftleri.
+    sertifika_uyarilari: imzalı sertifika niteliği dosyadaki sertifikayla uyuşmayan
+    imzalar (uyarilar'ın da içindedir; arayüz bunları öne çıkarır).
     """
     dis_bildir = bildir or (lambda *a: None)
     adimlar = []
@@ -197,6 +215,7 @@ def denetle(yollar, capa_tckn="", bildir=None):
     # ---- KAPI 2 ve 3: imza doğrulama, özete bağlılık -----------------------
     bildir("imza", "calisiyor", "imzalar doğrulanıyor…")
     tum = []
+    sertifika_uyarilari, uyarili_imzalar = [], set()
     for u in nushalar:
         dizin = _sertifika_dizini(u["sd"])
         for si in u["sd"]["imzalar"]:
@@ -212,6 +231,14 @@ def denetle(yollar, capa_tckn="", bildir=None):
                 raise Durdur(f"“{os.path.basename(u['yol'])}” dosyasındaki bir imza "
                              f"doğrulanamadı.\n\n{kim}: {sebep}")
             uyarilar.extend(_imza_bilgi_notlari(bi, cert))
+            # Imzali sertifika niteligi: uyusmazlik DURDURMAZ, acik uyari uretir.
+            sert_duzey, sert_notu = _imza_sertifikasi_notu(bi, cert_ham, cert)
+            if sert_duzey == "uyari":
+                uyarili_imzalar.add(bi["anahtar"])
+                if sert_notu not in sertifika_uyarilari:
+                    sertifika_uyarilari.append(sert_notu)
+            elif sert_duzey:
+                uyarilar.append(sert_notu)
             if disi:
                 uyarilar.append(
                     f"{cert['ad']} imzası standart dışı kodlanmış (DigestInfo'da NULL "
@@ -220,7 +247,9 @@ def denetle(yollar, capa_tckn="", bildir=None):
             tum.append({"u": u, "bi": bi, "cert": cert, "disi": disi})
     disi_sayi = sum(1 for t in tum if t["disi"])
     bildir("imza", "tamam", f"{len(tum)} imzanın tamamı geçerli" +
-           (f" ({disi_sayi} tanesinde standart dışı kodlama)" if disi_sayi else ""))
+           (f" ({disi_sayi} tanesinde standart dışı kodlama)" if disi_sayi else "") +
+           (f" · UYARI: {len(uyarili_imzalar)} imzada imzalı sertifika niteliği "
+            "dosyadaki sertifikayla uyuşmuyor" if uyarili_imzalar else ""))
     algler = sorted({t["bi"]["ozet_alg"].upper().replace("SHA", "SHA-") for t in tum})
     bildir("bag", "tamam", f"her imza bu belgenin özetine bağlı ({', '.join(algler)})")
 
@@ -329,6 +358,7 @@ def denetle(yollar, capa_tckn="", bildir=None):
             "ad": cert["ad"], "tckn": cert.get("tckn"), "unvan": cert.get("unvan"),
             "zaman": zaman_yaz(zaman_coz(bi.get("zaman"))),
             "capa": bi["anahtar"] in ortak, "disi": disi,
+            "sertifika_uyarisi": bi["anahtar"] in uyarili_imzalar,
         })
     baytlar = udf_baytlari(asil, yeni_sgn)
     with zipfile.ZipFile(io.BytesIO(baytlar)) as z:
@@ -345,7 +375,8 @@ def denetle(yollar, capa_tckn="", bildir=None):
         "baytlar": baytlar,
         "ad": ad + " (birleşik imzalı).udf",
         "imzacilar": imzacilar,
-        "uyarilar": list(dict.fromkeys(uyarilar)),
+        "uyarilar": list(dict.fromkeys(sertifika_uyarilari + uyarilar)),
+        "sertifika_uyarilari": sertifika_uyarilari,
         "denetlenemeyen": denetlenemeyen,
         "ozet": icerik_ozeti,
         "nushalar": [{"ad": os.path.basename(u["yol"]),

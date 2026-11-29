@@ -127,13 +127,20 @@ def denetim_raporu(sonuc):
             notlar.append("ortak imza")
         if imz.get("disi"):
             notlar.append("standart dışı kodlama")
+        if imz.get("sertifika_uyarisi"):
+            notlar.append(SERTIFIKA_UYARI_ETIKETI)
         ek = ("  [" + ", ".join(notlar) + "]") if notlar else ""
         s.append(f"  {i}. {imz['ad']}  (T.C. {imz.get('tckn') or '—'})  "
                  f"{imz['zaman']}{ek}")
     s += ["", f"BELGE ÖZETİ (SHA-256)", f"  {sonuc['ozet']}"]
-    if sonuc["uyarilar"]:
+    sert_uyarilari = sonuc.get("sertifika_uyarilari", [])
+    if sert_uyarilari:
+        s += ["", "UYARILAR"]
+        s += [f"  ⚠ {u}" for u in sert_uyarilari]
+    bilgi = [u for u in sonuc["uyarilar"] if u not in sert_uyarilari]
+    if bilgi:
         s += ["", "BİLGİ NOTLARI"]
-        s += [f"  • {u}" for u in sonuc["uyarilar"]]
+        s += [f"  • {u}" for u in bilgi]
     s += ["", "Bu rapor, imzaların birleştirilmesi sırasında yapılan denetimleri",
           "gösterir. Belgeler bilgisayardan çıkarılmamış, internet kullanılmamıştır.",
           "", f"{UYGULAMA_ADI} s{SURUM} · {YAZAR}"]
@@ -153,12 +160,32 @@ def tek_dosya_raporu(t):
             notlar.append("standart dışı kodlama")
         if imz.get("sure_denetlenemedi"):
             notlar.append("imza anındaki sertifika geçerliliği denetlenemedi")
+        if imz.get("sertifika_uyarisi"):
+            notlar.append(SERTIFIKA_UYARI_ETIKETI)
         ek = ("  [" + ", ".join(notlar) + "]") if notlar else ""
         s.append(f"  {i}. {imz['ad']}  (T.C. {imz.get('tckn') or '—'})  "
                  f"{imz['zaman']}{ek}")
-    s += ["", "BELGE ÖZETİ (SHA-256)", f"  {t['ozet']}",
-          "", f"{UYGULAMA_ADI} s{SURUM} · {YAZAR}"]
+    s += ["", "BELGE ÖZETİ (SHA-256)", f"  {t['ozet']}"]
+    if t.get("sertifika_uyarilari"):
+        s += ["", "UYARILAR"]
+        s += [f"  ⚠ {u}" for u in t["sertifika_uyarilari"]]
+    if t.get("bilgiler"):
+        s += ["", "BİLGİ NOTLARI"]
+        s += [f"  • {u}" for u in t["bilgiler"]]
+    s += ["", f"{UYGULAMA_ADI} s{SURUM} · {YAZAR}"]
     return "\n".join(s)
+
+
+SERTIFIKA_UYARI_ETIKETI = "UYARI: imzalı sertifika niteliği sertifikayla uyuşmuyor"
+
+
+def sertifika_uyari_satiri(imzacilar):
+    """Ana pencere için tek satırlık uyarı; uyuşmazlık yoksa boş metin."""
+    adlar = [i["ad"] for i in imzacilar if i.get("sertifika_uyarisi")]
+    if not adlar:
+        return ""
+    return ("\n⚠ İmzalı sertifika niteliği dosyadaki sertifikayla uyuşmuyor: "
+            + ", ".join(dict.fromkeys(adlar)) + ". Ayrıntı denetim raporunda.")
 
 
 class RaporPenceresi(tk.Toplevel):
@@ -411,6 +438,7 @@ class Uygulama(TEMEL_PENCERE):
                      else t["sebep"]) +
                     ("".join(f"\n⚠ {n}" for n in t.get("notlar", []))
                      if t["gecerli"] else "") +
+                    (sertifika_uyari_satiri(t["imzacilar"]) if t["gecerli"] else "") +
                     ("\nBirleştirmek için ikinci nüshayı da ekleyin."
                      if t["gecerli"] else ""))
                 if t["gecerli"]:
@@ -438,7 +466,8 @@ class Uygulama(TEMEL_PENCERE):
                 True, "Birleştirmeye uygun",
                 f"{len(sonuc['imzacilar'])} imza · 8 denetim geçildi\n"
                 f"Ortak imza: {', '.join(ortak) if ortak else '—'}" +
-                "".join(f"\n⚠ {n}" for n in sonuc.get("denetlenemeyen", [])))
+                "".join(f"\n⚠ {n}" for n in sonuc.get("denetlenemeyen", [])) +
+                sertifika_uyari_satiri(sonuc["imzacilar"]))
             self.birlestir_kutu.pack(pady=(0, 8))
             self.rapor_cerceve.pack()
         finally:
@@ -633,6 +662,8 @@ def _sinama(yollar, yaz):
         yaz(f"ÇIKTI: {sonuc['ad']}  ({len(sonuc['baytlar'])} bayt)")
         for i in sonuc["imzacilar"]:
             yaz(f"  · {i['ad']} — {i['zaman']}")
+        for u in sonuc.get("sertifika_uyarilari", []):
+            yaz(f"  UYARI: {u}")
     # Sürükle-bırak yalnız import edilebiliyor mu değil, KAYIT da oluyor mu?
     dnd = "yok"
     if SURUKLENEBILIR:

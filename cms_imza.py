@@ -232,12 +232,18 @@ def imza_bilgi(si):
 
     i = 3
     out["imzali_alanlar"] = []
+    # Imzali signingCertificate(V2) niteliklerinin ham degerleri: (ad, [DER, ...]).
+    # Imzaci kimligi (sid) imzali alan degildir; imzanin hangi sertifikayla
+    # atildigini imzaya baglayan tek sey budur (bkz. imza_dogrula).
+    out["sertifika_nitelikleri"] = []
     if f[i][0] == 0xA0:
         for a in coz_tlv(b, f[i][3], f[i][4]):
             p = coz_tlv(b, a[3], a[4])
             an = ad(oid_metin(b[p[0][3]:p[0][4]]))
             out["imzali_alanlar"].append(an)
             deger = coz_tlv(b, p[1][3], p[1][4])
+            if an in ("signingCertificateV2", "signingCertificate"):
+                out["sertifika_nitelikleri"].append((an, [ham(b, x) for x in deger]))
             if not deger:
                 continue
             v = b[deger[0][3]:deger[0][4]]

@@ -11,7 +11,7 @@ KATI denetlenir, dolayisiyla imza sahteciligine kapi acilmaz.
 """
 import hashlib
 
-from cms_imza import coz_tlv, oid_metin, tlv
+from cms_imza import coz_tlv, oid_metin, sertifika_bilgi, tlv
 
 OZET_OID = {
     "sha1": "1.3.14.3.2.26",
@@ -284,3 +284,152 @@ def imza_dogrula(bi, sertifika_ham, content):
     if icerik_turu and icerik_turu != "1.2.840.113549.1.7.1":
         return False, False, "beklenmeyen içerik türü"
     return True, disi, ""
+
+
+# --------------------------------------------------------------------------
+# Imzali sertifika niteligi (ESS signingCertificate / signingCertificateV2)
+# --------------------------------------------------------------------------
+# SignerInfo'daki imzaci kimligi (issuer, seri) imzalanan veriye dahil DEGILDIR.
+# Dosyadaki sertifika, ayni acik anahtari tasiyan baska bir sertifikayla (baska
+# ad, baska T.C. no) degistirilirse imza matematiksel olarak yine dogrulanir.
+# CAdES bunu imzali signingCertificate(V2) niteligiyle kapatir: imzaci, kullandigi
+# sertifikanin ozetini imzanin icine yazar (RFC 5035; v1: RFC 2634, yalniz SHA-1).
+#
+#   SigningCertificateV2 ::= SEQUENCE { certs SEQUENCE OF ESSCertIDv2, policies OPT }
+#   ESSCertIDv2 ::= SEQUENCE { hashAlgorithm AlgorithmIdentifier DEFAULT sha256,
+#                              certHash OCTET STRING, issuerSerial IssuerSerial OPT }
+#   ESSCertID   ::= SEQUENCE { certHash OCTET STRING (SHA-1), issuerSerial OPT }
+#   IssuerSerial ::= SEQUENCE { issuer GeneralNames, serialNumber INTEGER }
+#
+# Dizideki ILK kimlik imzalayan sertifikadir; sonrakiler (zincir) denetlenmez.
+OID_OZET = {v: k for k, v in OZET_OID.items()}
+_NITELIK_YOK = ("imzalı sertifika niteliği (signingCertificateV2) yok; imzanın "
+                "dosyadaki sertifikayla atıldığı ayrıca denetlenemedi.")
+_KIMLIK_DOGRULA = ("İmza başka bir sertifikayla atılmış ya da dosyadaki sertifika "
+                   "sonradan değiştirilmiş olabilir; imzacının kimliğini ayrıca doğrulayın.")
+
+
+def _ess_ilk_kimlik(v, v2):
+    """Nitelik degeri -> (ozet_oid, ozet, veren_adlari | None, seri | None).
+
+    veren_adlari: IssuerSerial.issuer icindeki directoryName'lerin (Name) DER'leri.
+    Beklenmeyen yapida ValueError/IndexError verir.
+    """
+    ust = coz_tlv(v)
+    if len(ust) != 1 or ust[0][0] != 0x30:
+        raise ValueError("SigningCertificate SEQUENCE degil")
+    f = coz_tlv(v, ust[0][3], ust[0][4])
+    if not f or f[0][0] != 0x30:
+        raise ValueError("certs yok")
+    kimlikler = coz_tlv(v, f[0][3], f[0][4])
+    if not kimlikler or kimlikler[0][0] != 0x30:
+        raise ValueError("ESSCertID yok")
+    e = coz_tlv(v, kimlikler[0][3], kimlikler[0][4])
+
+    i = 0
+    ozet_oid = OZET_OID["sha256" if v2 else "sha1"]
+    if v2 and e[i][0] == 0x30:                       # hashAlgorithm (yoksa SHA-256)
+        alg = coz_tlv(v, e[i][3], e[i][4])
+        if alg[0][0] != 0x06:
+            raise ValueError("hashAlgorithm OID degil")
+        ozet_oid = oid_metin(v[alg[0][3]:alg[0][4]])
+        i += 1
+    if e[i][0] != 0x04:
+        raise ValueError("certHash yok")
+    ozet = v[e[i][3]:e[i][4]]
+    i += 1
+    if i == len(e):
+        return ozet_oid, ozet, None, None
+    if i + 1 != len(e) or e[i][0] != 0x30:
+        raise ValueError("ESSCertID'de beklenmeyen alan")
+    vs = coz_tlv(v, e[i][3], e[i][4])                # IssuerSerial
+    if len(vs) != 2 or vs[0][0] != 0x30 or vs[1][0] != 0x02:
+        raise ValueError("IssuerSerial bozuk")
+    adlar = [v[g[3]:g[4]] for g in coz_tlv(v, vs[0][3], vs[0][4])
+             if g[0] == 0xA4]                        # [4] EXPLICIT directoryName
+    return ozet_oid, ozet, adlar, int.from_bytes(v[vs[1][3]:vs[1][4]], "big")
+
+
+def _ad_normal(der):
+    """Name DER -> karsilastirma bicimi: dizgi turu, buyuk/kucuk harf ve bosluk
+    farki gozetilmez (RFC 5280 m.7.1'in sade hali). Guvenlik buna dayanmaz:
+    baglayici olan ozettir; bu yalniz yersiz uyariyi onler."""
+    s = coz_tlv(der)[0]
+    out = []
+    for rdn in coz_tlv(der, s[3], s[4]):
+        kume = []
+        for atv in coz_tlv(der, rdn[3], rdn[4]):
+            p = coz_tlv(der, atv[3], atv[4])
+            kod = {0x1E: "utf-16-be", 0x1C: "utf-32-be"}.get(p[1][0], "utf-8")
+            metin = der[p[1][3]:p[1][4]].decode(kod, "replace")
+            kume.append((der[p[0][3]:p[0][4]], " ".join(metin.split()).casefold()))
+        out.append(sorted(kume))
+    return out
+
+
+def _ad_ayni(a, b):
+    if a == b:
+        return True
+    try:
+        return _ad_normal(a) == _ad_normal(b)
+    except (ValueError, IndexError):
+        return False
+
+
+def _nitelik_denetle(nitelik, deger, sertifika_ham):
+    """Tek bir nitelik degeri icin (duzey, aciklama)."""
+    cozulemedi = ("uyari", f"imzalı sertifika niteliği ({nitelik}) çözümlenemedi; imzanın "
+                           "dosyadaki sertifikayla atıldığı denetlenemedi.")
+    try:
+        ozet_oid, ozet, adlar, seri = _ess_ilk_kimlik(
+            deger, v2=nitelik == "signingCertificateV2")
+        sert = sertifika_bilgi(sertifika_ham, coz_tlv(sertifika_ham)[0])
+    except (ValueError, IndexError):
+        return cozulemedi
+    ozet_adi = OID_OZET.get(ozet_oid)
+    if not ozet_adi:
+        return "bilgi", ("imzalı sertifika niteliğinin özet algoritması desteklenmiyor "
+                         f"({ozet_oid}); imzanın dosyadaki sertifikayla atıldığı "
+                         "denetlenemedi.")
+    if hashlib.new(ozet_adi, sertifika_ham).digest() != ozet:
+        return "uyari", (f"imzalı sertifika özeti ({nitelik}, "
+                         f"{ozet_adi.upper().replace('SHA', 'SHA-')}) dosyadaki "
+                         "sertifikayla UYUŞMUYOR. " + _KIMLIK_DOGRULA)
+    if adlar is not None:
+        # directoryName hic yoksa (baska tur GeneralName) yalniz seri karsilastirilir
+        veren_ayni = not adlar or any(_ad_ayni(a, sert["issuer_der"]) for a in adlar)
+        if not veren_ayni or seri != sert["seri"]:
+            return "uyari", (f"imzalı sertifika niteliğindeki ({nitelik}) sertifika veren "
+                             "ve seri numarası bilgisi dosyadaki sertifikayla UYUŞMUYOR "
+                             "(sertifika özeti eşleşiyor). " + _KIMLIK_DOGRULA)
+    return None, ""
+
+
+def imza_sertifikasi_denetle(bi, sertifika_ham):
+    """Imzali signingCertificateV2 (yoksa v1) niteligini, imzanin dogrulandigi
+    sertifikayla karsilastirir. Imzanin kendisi gecerliyse cagrilir.
+
+    Doner: (duzey, aciklama)
+      None    — nitelik var ve sertifikayla eslesiyor
+      "uyari" — uyusmuyor, cozumlenemedi ya da birden fazla
+      "bilgi" — nitelik yok ya da ozet algoritmasi desteklenmiyor
+    aciklama, "<ad> imzasında " ifadesinin devami olacak bicimde yazilir.
+    """
+    nitelikler = bi.get("sertifika_nitelikleri") or []
+    if not nitelikler:
+        return "bilgi", _NITELIK_YOK
+    sonuclar = []
+    # V2 once; ikisi de varsa ikisi de denetlenir, biri uyusmuyorsa uyarilir.
+    for nitelik in ("signingCertificateV2", "signingCertificate"):
+        degerler = [d for ad_, d in nitelikler if ad_ == nitelik]
+        if not degerler:
+            continue
+        if len(degerler) != 1 or len(degerler[0]) != 1:      # RFC 5035 m.3: tek olmali
+            return "uyari", (f"birden fazla ya da boş imzalı sertifika niteliği ({nitelik}) "
+                             "var; imzanın dosyadaki sertifikayla atıldığı denetlenemedi.")
+        sonuclar.append(_nitelik_denetle(nitelik, degerler[0][0], sertifika_ham))
+    for duzey in ("uyari", None, "bilgi"):
+        for s in sonuclar:
+            if s[0] == duzey:
+                return s
+    return "bilgi", _NITELIK_YOK
