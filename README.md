@@ -13,11 +13,11 @@ tutanak için beklenen süre günlerden saatlere iner.
 
 ![Ardışık imza ile eşzamanlı imzanın karşılaştırması](tanitim/program.png)
 
-## Sürüm 1.1'de yeni
+## Sürüm 1.1.2'de yeni
 
-![Sürüm 1.1 yenilikleri](tanitim/surum-1.1.png)
+![Sürüm 1.1.2 değişiklikleri](tanitim/surum-1.1.2.png)
 
-Ayrıntılar [sürüm notunda](../../releases/tag/v1.1).
+Ayrıntılar [sürüm notunda](../../releases/latest).
 
 ## İndirme
 
